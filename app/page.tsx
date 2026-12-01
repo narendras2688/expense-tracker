@@ -47,17 +47,8 @@ export default function ExpenseTracker() {
   const [password, setPassword] = useState('');
   const [isSignUp, setIsSignUp] = useState(false);
 
-  const today = new Date().toISOString().split('T')[0];
-  const firstDayOfMonth = new Date(
-    new Date().getFullYear(),
-    new Date().getMonth(),
-    1
-  )
-    .toISOString()
-    .split('T')[0];
-
-  const [startDate, setStartDate] = useState(firstDayOfMonth);
-  const [endDate, setEndDate] = useState(today);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [filterCategory, setFilterCategory] = useState('all');
 
   const [categories, setCategories] = useState<Category[]>([]);
@@ -68,7 +59,7 @@ export default function ExpenseTracker() {
   // New Expense Form State
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
-  const [paymentDate, setPaymentDate] = useState(today);
+  const [paymentDate, setPaymentDate] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
 
@@ -99,6 +90,17 @@ export default function ExpenseTracker() {
   const [editRuleAmount, setEditRuleAmount] = useState('');
   const [editRuleDay, setEditRuleDay] = useState('1');
   const [editRuleCategory, setEditRuleCategory] = useState('');
+  useEffect(() => {
+    const now = new Date();
+    const todayStr = now.toISOString().split('T')[0];
+    const firstDayStr = new Date(now.getFullYear(), now.getMonth(), 1)
+      .toISOString()
+      .split('T')[0];
+
+    setStartDate(firstDayStr);
+    setEndDate(todayStr);
+    setPaymentDate(todayStr);
+  }, []);
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => {
@@ -115,17 +117,13 @@ export default function ExpenseTracker() {
     return () => subscription.unsubscribe();
   }, []);
 
-  useEffect(() => {
-    if (session) {
+    useEffect(() => {
+    if (session && startDate && endDate) {
       fetchInitialData();
-    }
-  }, [session]);
-
-  useEffect(() => {
-    if (session) {
       fetchTransactions();
     }
   }, [session, startDate, endDate, filterCategory]);
+
 
   async function handleAuth(e: React.FormEvent) {
     e.preventDefault();
