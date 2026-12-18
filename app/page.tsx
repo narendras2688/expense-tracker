@@ -4,360 +4,211 @@ import { useState, useEffect } from 'react';
 import { Session } from '@supabase/supabase-js';
 import { supabase } from '@/lib/supabase';
 import {
-  Paperclip,
-  Plus,
-  RefreshCw,
-  CheckCircle,
-  Clock,
-  Trash2,
-  Pencil,
-  LogOut,
-  FilePlus2,
-} from 'lucide-react';
+  Account,
+  Category,
+  RecurringRule,
+  Transaction,
+  TxType,
+  getBalanceDelta,
+  estimateLoanSplit,
+} from '@/types/expense';
+import AccountsSection from '@/components/AccountsSection';
+import { Paperclip, Plus, RefreshCw, CheckCircle, Clock, LogOut, Trash2, Pencil } from 'lucide-react';
 
-type Category = {
-  id: string;
-  name: string;
-  type: 'fixed' | 'variable';
-};
+type TimeframePreset = 'current_month' | 'last_month' | 'next_month' | 'last_quarter' | 'first_half' | 'full_year' | 'last_year' | 'custom';
 
-type RecurringRule = {
-  id: string;
-  title: string;
-  default_amount: number;
-  due_day: number;
-  category_id: string;
-  is_variable_amount: boolean;
-};
-
-type Transaction = {
-  id: string;
-  title: string;
-  amount: number;
-  payment_date: string;
-  category_id: string;
-  recurring_rule_id: string | null;
-  status: 'paid' | 'pending';
-  receipt_url: string | null;
-  is_estimated?: boolean;
-  categories?: { name: string; type: string };
-};
-
-type TimeframePreset =
-  | 'current_month'
-  | 'last_month'
-  | 'next_month'
-  | 'last_quarter'
-  | 'first_half'
-  | 'complete_year'
-  | 'last_year'
-  | 'custom';
-
-function formatDateLocal(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
-function getPresetRange(preset: TimeframePreset): { start: string; end: string } {
+function computePresetDates(preset: TimeframePreset): { start: string; end: string } {
   const now = new Date();
-  const year = now.getFullYear();
-  const month = now.getMonth();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
   switch (preset) {
-    case 'current_month':
-      return {
-        start: formatDateLocal(new Date(year, month, 1)),
-        end: formatDateLocal(new Date(year, month + 1, 0)),
-      };
     case 'last_month':
-      return {
-        start: formatDateLocal(new Date(year, month - 1, 1)),
-        end: formatDateLocal(new Date(year, month, 0)),
-      };
+      return { start: fmt(new Date(y, m - 1, 1)), end: fmt(new Date(y, m, 0)) };
     case 'next_month':
-      return {
-        start: formatDateLocal(new Date(year, month + 1, 1)),
-        end: formatDateLocal(new Date(year, month + 2, 0)),
-      };
+      return { start: fmt(new Date(y, m + 1, 1)), end: fmt(new Date(y, m + 2, 0)) };
     case 'last_quarter': {
-      const currentQuarter = Math.floor(month / 3);
-      const lastQuarterStartMonth = (currentQuarter - 1) * 3;
-      return {
-        start: formatDateLocal(new Date(year, lastQuarterStartMonth, 1)),
-        end: formatDateLocal(new Date(year, lastQuarterStartMonth + 3, 0)),
-      };
+      const qStartMonth = Math.floor(m / 3) * 3 - 3;
+      return { start: fmt(new Date(y, qStartMonth, 1)), end: fmt(new Date(y, qStartMonth + 3, 0)) };
     }
     case 'first_half':
-      return {
-        start: `${year}-01-01`,
-        end: `${year}-06-30`,
-      };
-    case 'complete_year':
-      return {
-        start: `${year}-01-01`,
-        end: `${year}-12-31`,
-      };
+      return { start: `${y}-01-01`, end: `${y}-06-30` };
+    case 'full_year':
+      return { start: `${y}-01-01`, end: `${y}-12-31` };
     case 'last_year':
-      return {
-        start: `${year - 1}-01-01`,
-        end: `${year - 1}-12-31`,
-      };
-    case 'custom':
+      return { start: `${y - 1}-01-01`, end: `${y - 1}-12-31` };
+    case 'current_month':
     default:
-      return {
-        start: formatDateLocal(new Date(year, month, 1)),
-        end: formatDateLocal(new Date(year, month + 1, 0)),
-      };
+      return { start: fmt(new Date(y, m, 1)), end: fmt(new Date(y, m + 1, 0)) };
   }
 }
 
 export default function ExpenseTracker() {
-  // Auth state
   const [session, setSession] = useState<Session | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isSignUp, setIsSignUp] = useState(false);
 
-  // Filter state (initialized in useEffect to avoid Next.js 16 prerender Date errors)
-  const [timeframePreset, setTimeframePreset] = useState<TimeframePreset>('current_month');
+  const [preset, setPreset] = useState<TimeframePreset>('current_month');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
-  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('all');
+  const [filterCategory, setFilterCategory] = useState('all');
 
-  // Data state
   const [categories, setCategories] = useState<Category[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
   const [rules, setRules] = useState<RecurringRule[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Direct Expense Form state
+  // Add Transaction Form
+  const [txType, setTxType] = useState<TxType>('expense');
+  const [accountId, setAccountId] = useState('');
   const [title, setTitle] = useState('');
   const [amount, setAmount] = useState('');
+  const [principalAmt, setPrincipalAmt] = useState('');
+  const [interestAmt, setInterestAmt] = useState('');
   const [paymentDate, setPaymentDate] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [receiptFile, setReceiptFile] = useState<File | null>(null);
 
-  // Recurring Rule Form state
+  // Add Recurring Rule Form
+  const [ruleTxType, setRuleTxType] = useState<'expense' | 'loan_payment' | 'cc_payment'>('expense');
+  const [ruleAccountId, setRuleAccountId] = useState('');
   const [ruleTitle, setRuleTitle] = useState('');
   const [ruleAmount, setRuleAmount] = useState('');
   const [ruleDay, setRuleDay] = useState('1');
   const [ruleCategory, setRuleCategory] = useState('');
   const [ruleIsVariable, setRuleIsVariable] = useState(false);
 
-  // Inline New Category Modal state
-  const [showNewCatModal, setShowNewCatModal] = useState(false);
-  const [newCatName, setNewCatName] = useState('');
-  const [newCatType, setNewCatType] = useState<'fixed' | 'variable'>('variable');
-  const [newCatTarget, setNewCatTarget] = useState<'tx' | 'rule' | 'editTx' | 'editRule'>('tx');
-
-  // Edit Transaction Modal state
-  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
-  const [editTitle, setEditTitle] = useState('');
-  const [editAmount, setEditAmount] = useState('');
-  const [editDate, setEditDate] = useState('');
-  const [editCategoryId, setEditCategoryId] = useState('');
-  const [editStatus, setEditStatus] = useState<'paid' | 'pending'>('paid');
-  const [editReceiptFile, setEditReceiptFile] = useState<File | null>(null);
-
-  // Edit Recurring Rule Modal state
+  // Edit Recurring Rule Modal
   const [editingRule, setEditingRule] = useState<RecurringRule | null>(null);
+  const [editRuleTxType, setEditRuleTxType] = useState<'expense' | 'loan_payment' | 'cc_payment'>('expense');
+  const [editRuleAccountId, setEditRuleAccountId] = useState('');
   const [editRuleTitle, setEditRuleTitle] = useState('');
   const [editRuleAmount, setEditRuleAmount] = useState('');
   const [editRuleDay, setEditRuleDay] = useState('1');
   const [editRuleCategory, setEditRuleCategory] = useState('');
   const [editRuleIsVariable, setEditRuleIsVariable] = useState(false);
 
-  // Initialize default dates on client mount
-  useEffect(() => {
-    const initialRange = getPresetRange('current_month');
-    setStartDate(initialRange.start);
-    setEndDate(initialRange.end);
-    setPaymentDate(formatDateLocal(new Date()));
-  }, []);
+  // Edit Transaction Modal
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [editTxType, setEditTxType] = useState<TxType>('expense');
+  const [editAccountId, setEditAccountId] = useState('');
+  const [editTitle, setEditTitle] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editPrincipal, setEditPrincipal] = useState('');
+  const [editInterest, setEditInterest] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editCategoryId, setEditCategoryId] = useState('');
+  const [editStatus, setEditStatus] = useState<'paid' | 'pending'>('paid');
+  const [editFile, setEditFile] = useState<File | null>(null);
 
-  // Auth listener
   useEffect(() => {
+    const { start, end } = computePresetDates('current_month');
+    const now = new Date();
+    const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    setStartDate(start);
+    setEndDate(end);
+    setPaymentDate(todayStr);
+
     supabase.auth.getSession().then(({ data: { session } }) => {
       setSession(session);
       setAuthLoading(false);
     });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-    });
-
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => setSession(session));
     return () => subscription.unsubscribe();
   }, []);
 
-  // Load categories & rules once authenticated
-  useEffect(() => {
-    if (session) {
-      fetchInitialData();
-    }
-  }, [session]);
-
-  // Reload transactions whenever timeframe or category filter changes
   useEffect(() => {
     if (session && startDate && endDate) {
+      fetchReferenceData();
       fetchTransactions();
     }
-  }, [session, startDate, endDate, selectedCategoryFilter]);
+  }, [session, startDate, endDate, filterCategory]);
 
-  function handlePresetChange(preset: TimeframePreset) {
-    setTimeframePreset(preset);
-    if (preset !== 'custom') {
-      const range = getPresetRange(preset);
-      setStartDate(range.start);
-      setEndDate(range.end);
-    }
-  }
-
-  async function handleAuth(e: React.FormEvent) {
-    e.preventDefault();
-    setLoading(true);
-    const { error } = isSignUp
-      ? await supabase.auth.signUp({ email, password })
-      : await supabase.auth.signInWithPassword({ email, password });
-
-    if (error) {
-      alert(error.message);
-    } else if (isSignUp) {
-      alert('Account created! You can now sign in.');
-    }
-    setLoading(false);
-  }
-
-  async function handleSignOut() {
-    await supabase.auth.signOut();
-    setTransactions([]);
-    setRules([]);
-  }
-
-  async function fetchInitialData() {
-    const { data: catData } = await supabase
-      .from('categories')
-      .select('*')
-      .order('name', { ascending: true });
+  async function fetchReferenceData() {
+    const [{ data: catData }, { data: accData }, { data: ruleData }] = await Promise.all([
+      supabase.from('categories').select('*').order('name'),
+      supabase.from('accounts').select('*').order('name'),
+      supabase.from('recurring_rules').select('*').eq('is_active', true).order('due_day'),
+    ]);
 
     if (catData) {
       setCategories(catData);
-      if (catData.length > 0) {
-        if (!categoryId) setCategoryId(catData[0].id);
-        const firstFixed = catData.find((c) => c.type === 'fixed');
-        if (!ruleCategory) setRuleCategory(firstFixed ? firstFixed.id : catData[0].id);
+      if (!categoryId && catData.length > 0) setCategoryId(catData[0].id);
+      if (!ruleCategory && catData.length > 0) {
+        const fixed = catData.find((c) => c.type === 'fixed');
+        setRuleCategory(fixed ? fixed.id : catData[0].id);
       }
     }
-
-    const { data: ruleData } = await supabase
-      .from('recurring_rules')
-      .select('*')
-      .eq('is_active', true)
-      .order('due_day', { ascending: true });
-
+    if (accData) setAccounts(accData);
     if (ruleData) setRules(ruleData);
   }
 
   async function fetchTransactions() {
     let query = supabase
       .from('transactions')
-      .select('*, categories(name, type)')
+      .select('*, categories(name, type), accounts(name, type, interest_rate)')
       .gte('payment_date', startDate)
       .lte('payment_date', endDate)
       .order('payment_date', { ascending: false });
 
-    if (selectedCategoryFilter !== 'all') {
-      query = query.eq('category_id', selectedCategoryFilter);
-    }
+    if (filterCategory !== 'all') query = query.eq('category_id', filterCategory);
 
-    const { data } = await query;
+    const { data, error } = await query;
+    if (error) console.error(error.message);
     if (data) setTransactions(data);
   }
 
+  function autoFillLoanSplit(totalStr: string, accId: string) {
+    const total = parseFloat(totalStr) || 0;
+    const loan = accounts.find((a) => a.id === accId);
+    if (!loan) {
+      setPrincipalAmt(totalStr);
+      setInterestAmt('0');
+      return;
+    }
+    const { principal, interest } = estimateLoanSplit(total, loan.current_balance, loan.interest_rate);
+    setPrincipalAmt(String(principal));
+    setInterestAmt(String(interest));
+  }
+
+  async function adjustAccountBalance(accId: string | null | undefined, delta: number) {
+    if (!accId || delta === 0) return;
+    const { data: acc } = await supabase.from('accounts').select('current_balance').eq('id', accId).single();
+    if (!acc) return;
+    const updated = Math.max(0, Number((Number(acc.current_balance) + delta).toFixed(2)));
+    await supabase.from('accounts').update({ current_balance: updated }).eq('id', accId);
+  }
+
   async function uploadReceipt(file: File): Promise<string | null> {
-    const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const filePath = `${session?.user.id || 'public'}/${Date.now()}-${cleanName}`;
-    const { data: uploadData, error } = await supabase.storage
-      .from('receipts')
-      .upload(filePath, file);
-
-    if (error || !uploadData) {
-      alert(`Receipt upload failed: ${error?.message || 'Unknown error'}`);
-      return null;
-    }
-
-    const { data: publicUrlData } = supabase.storage
-      .from('receipts')
-      .getPublicUrl(filePath);
-
-    return publicUrlData.publicUrl;
+    const fileName = `${Date.now()}-${file.name.replace(/[^a-zA-Z0-9.-]/g, '_')}`;
+    const { data, error } = await supabase.storage.from('receipts').upload(fileName, file);
+    if (error || !data) return null;
+    return supabase.storage.from('receipts').getPublicUrl(fileName).data.publicUrl;
   }
 
-  // Inline category creation from any dropdown
-  function handleCategorySelect(
-    value: string,
-    target: 'tx' | 'rule' | 'editTx' | 'editRule'
-  ) {
-    if (value === '__add_new__') {
-      setNewCatTarget(target);
-      setNewCatType(target === 'rule' || target === 'editRule' ? 'fixed' : 'variable');
-      setNewCatName('');
-      setShowNewCatModal(true);
-      return;
-    }
-
-    if (target === 'tx') setCategoryId(value);
-    if (target === 'rule') setRuleCategory(value);
-    if (target === 'editTx') setEditCategoryId(value);
-    if (target === 'editRule') setEditRuleCategory(value);
-  }
-
-  async function handleCreateCategory(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newCatName.trim()) return;
-
-    const { data, error } = await supabase
-      .from('categories')
-      .insert({ name: newCatName.trim(), type: newCatType })
-      .select()
-      .single();
-
-    if (error) {
-      alert(error.message);
-      return;
-    }
-
-    if (data) {
-      await fetchInitialData();
-      if (newCatTarget === 'tx') setCategoryId(data.id);
-      if (newCatTarget === 'rule') setRuleCategory(data.id);
-      if (newCatTarget === 'editTx') setEditCategoryId(data.id);
-      if (newCatTarget === 'editRule') setEditRuleCategory(data.id);
-    }
-
-    setShowNewCatModal(false);
-    setNewCatName('');
-  }
-
-  // Add direct expense + receipt
   async function handleAddTransaction(e: React.FormEvent) {
     e.preventDefault();
     setLoading(true);
+    const receiptUrl = receiptFile ? await uploadReceipt(receiptFile) : null;
+    const numAmount = parseFloat(amount) || 0;
+    const linkedAccId = txType === 'expense' ? null : accountId || null;
 
-    let receiptUrl: string | null = null;
-    if (receiptFile) {
-      receiptUrl = await uploadReceipt(receiptFile);
-    }
+    const pVal = txType === 'loan_payment' ? parseFloat(principalAmt) || 0 : null;
+    const iVal = txType === 'loan_payment' ? parseFloat(interestAmt) || 0 : null;
 
     const { error } = await supabase.from('transactions').insert({
       title,
-      amount: parseFloat(amount),
+      amount: numAmount,
       payment_date: paymentDate,
       category_id: categoryId || null,
+      account_id: linkedAccId,
+      tx_type: txType,
+      principal_amount: pVal,
+      interest_amount: iVal,
       status: 'paid',
       receipt_url: receiptUrl,
       is_estimated: false,
@@ -369,43 +220,42 @@ export default function ExpenseTracker() {
       return;
     }
 
+    await adjustAccountBalance(linkedAccId, getBalanceDelta(txType, numAmount, 'paid', pVal));
     setTitle('');
     setAmount('');
+    setPrincipalAmt('');
+    setInterestAmt('');
     setReceiptFile(null);
-    await fetchTransactions();
+    await Promise.all([fetchReferenceData(), fetchTransactions()]);
     setLoading(false);
   }
 
-  // Add recurring monthly rule
   async function handleAddRule(e: React.FormEvent) {
     e.preventDefault();
+    const linkedAccId = ruleTxType === 'expense' ? null : ruleAccountId || null;
     const { error } = await supabase.from('recurring_rules').insert({
       title: ruleTitle,
-      default_amount: parseFloat(ruleAmount),
+      default_amount: parseFloat(ruleAmount) || 0,
       due_day: parseInt(ruleDay, 10),
       category_id: ruleCategory || null,
       is_variable_amount: ruleIsVariable,
+      account_id: linkedAccId,
+      tx_type: ruleTxType,
     });
-
     if (error) {
       alert(error.message);
       return;
     }
-
     setRuleTitle('');
     setRuleAmount('');
     setRuleIsVariable(false);
-    fetchInitialData();
-  }
-
-  async function handleDeleteRule(id: string) {
-    if (!confirm('Remove this monthly recurring template?')) return;
-    await supabase.from('recurring_rules').delete().eq('id', id);
-    fetchInitialData();
+    await fetchReferenceData();
   }
 
   function openEditRuleModal(rule: RecurringRule) {
     setEditingRule(rule);
+    setEditRuleTxType(rule.tx_type || 'expense');
+    setEditRuleAccountId(rule.account_id || '');
     setEditRuleTitle(rule.title);
     setEditRuleAmount(String(rule.default_amount));
     setEditRuleDay(String(rule.due_day));
@@ -416,55 +266,40 @@ export default function ExpenseTracker() {
   async function handleSaveRuleEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editingRule) return;
+    const linkedAccId = editRuleTxType === 'expense' ? null : editRuleAccountId || null;
 
-    const { error } = await supabase
+    await supabase
       .from('recurring_rules')
       .update({
         title: editRuleTitle,
-        default_amount: parseFloat(editRuleAmount),
+        default_amount: parseFloat(editRuleAmount) || 0,
         due_day: parseInt(editRuleDay, 10),
         category_id: editRuleCategory || null,
         is_variable_amount: editRuleIsVariable,
+        tx_type: editRuleTxType,
+        account_id: linkedAccId,
       })
       .eq('id', editingRule.id);
 
-    if (error) {
-      alert(error.message);
-      return;
-    }
-
     setEditingRule(null);
-    fetchInitialData();
+    await fetchReferenceData();
   }
 
-  // Multi-month duplicate-safe population across selected timeframe
   async function generateBillsForTimeframe() {
-    if (!startDate || !endDate || rules.length === 0) {
-      alert('Add at least one active monthly template first.');
-      return;
+    if (!startDate || !endDate || rules.length === 0) return;
+    const [sy, sm] = startDate.split('-').map(Number);
+    const [ey, em] = endDate.split('-').map(Number);
+
+    const months: { y: number; m: number }[] = [];
+    let cy = sy, cm = sm;
+    while (cy < ey || (cy === ey && cm <= em)) {
+      months.push({ y: cy, m: cm });
+      cm++;
+      if (cm > 12) { cm = 1; cy++; }
     }
 
-    const [startYear, startMonth] = startDate.split('-').map(Number);
-    const [endYear, endMonth] = endDate.split('-').map(Number);
-
-    const monthsToCheck: { year: number; month: number }[] = [];
-    let y = startYear;
-    let m = startMonth;
-
-    while (y < endYear || (y === endYear && m <= endMonth)) {
-      monthsToCheck.push({ year: y, month: m });
-      m++;
-      if (m > 12) {
-        m = 1;
-        y++;
-      }
-    }
-
-    const rangeStart = `${startYear}-${String(startMonth).padStart(2, '0')}-01`;
-    const nextAfterEnd =
-      endMonth === 12
-        ? `${endYear + 1}-01-01`
-        : `${endYear}-${String(endMonth + 1).padStart(2, '0')}-01`;
+    const rangeStart = `${sy}-${String(sm).padStart(2, '0')}-01`;
+    const nextAfterEnd = em === 12 ? `${ey + 1}-01-01` : `${ey}-${String(em + 1).padStart(2, '0')}-01`;
 
     const { data: existing } = await supabase
       .from('transactions')
@@ -473,27 +308,37 @@ export default function ExpenseTracker() {
       .lt('payment_date', nextAfterEnd)
       .not('recurring_rule_id', 'is', null);
 
-    const existingKeys = new Set(
-      (existing || []).map((t) => `${t.recurring_rule_id}-${t.payment_date.slice(0, 7)}`)
-    );
+    const existingKeys = new Set((existing || []).map((t) => `${t.recurring_rule_id}-${t.payment_date.slice(0, 7)}`));
 
     const newBills = [];
-    for (const { year, month } of monthsToCheck) {
-      const monthStr = String(month).padStart(2, '0');
-      const yearMonthKey = `${year}-${monthStr}`;
-      const lastDayOfMonth = new Date(year, month, 0).getDate();
+    for (const { y, m } of months) {
+      const ymKey = `${y}-${String(m).padStart(2, '0')}`;
+      const lastDay = new Date(y, m, 0).getDate();
+      for (const r of rules) {
+        if (!existingKeys.has(`${r.id}-${ymKey}`)) {
+          let pVal: number | null = null;
+          let iVal: number | null = null;
+          if (r.tx_type === 'loan_payment' && r.account_id) {
+            const loan = accounts.find((a) => a.id === r.account_id);
+            if (loan) {
+              const split = estimateLoanSplit(r.default_amount, loan.current_balance, loan.interest_rate);
+              pVal = split.principal;
+              iVal = split.interest;
+            }
+          }
 
-      for (const rule of rules) {
-        if (!existingKeys.has(`${rule.id}-${yearMonthKey}`)) {
-          const safeDay = String(Math.min(rule.due_day, lastDayOfMonth)).padStart(2, '0');
           newBills.push({
-            title: rule.title,
-            amount: rule.default_amount,
-            payment_date: `${yearMonthKey}-${safeDay}`,
-            category_id: rule.category_id,
-            recurring_rule_id: rule.id,
+            title: r.title,
+            amount: r.default_amount,
+            payment_date: `${ymKey}-${String(Math.min(r.due_day, lastDay)).padStart(2, '0')}`,
+            category_id: r.category_id,
+            recurring_rule_id: r.id,
+            account_id: r.account_id || null,
+            tx_type: r.tx_type || 'expense',
+            principal_amount: pVal,
+            interest_amount: iVal,
             status: 'pending',
-            is_estimated: Boolean(rule.is_variable_amount),
+            is_estimated: Boolean(r.is_variable_amount),
           });
         }
       }
@@ -504,20 +349,18 @@ export default function ExpenseTracker() {
       return;
     }
 
-    const { error } = await supabase.from('transactions').insert(newBills);
-    if (error) {
-      alert(error.message);
-      return;
-    }
-
-    fetchTransactions();
+    await supabase.from('transactions').insert(newBills);
+    await fetchTransactions();
   }
 
-  // 1-click Paid <-> Pending status toggle
   async function toggleStatus(tx: Transaction) {
     const nextStatus = tx.status === 'paid' ? 'pending' : 'paid';
+    const oldDelta = getBalanceDelta(tx.tx_type, tx.amount, tx.status, tx.principal_amount);
+    const newDelta = getBalanceDelta(tx.tx_type, tx.amount, nextStatus, tx.principal_amount);
+
     await supabase.from('transactions').update({ status: nextStatus }).eq('id', tx.id);
-    fetchTransactions();
+    await adjustAccountBalance(tx.account_id, newDelta - oldDelta);
+    await Promise.all([fetchReferenceData(), fetchTransactions()]);
   }
 
   function openEditModal(tx: Transaction) {
@@ -525,111 +368,124 @@ export default function ExpenseTracker() {
     setEditTitle(tx.title);
     setEditAmount(String(tx.amount));
     setEditDate(tx.payment_date);
-    setEditCategoryId(tx.category_id);
+    setEditCategoryId(tx.categories ? categories.find((c) => c.name === tx.categories?.name)?.id || '' : '');
     setEditStatus(tx.status);
-    setEditReceiptFile(null);
+    setEditFile(null);
+
+    const currentType = tx.tx_type || 'expense';
+    setEditTxType(currentType);
+    setEditAccountId(tx.account_id || '');
+
+    if (currentType === 'loan_payment') {
+      if (tx.principal_amount !== null && tx.principal_amount !== undefined) {
+        setEditPrincipal(String(tx.principal_amount));
+        setEditInterest(String(tx.interest_amount ?? 0));
+      } else {
+        const loan = accounts.find((a) => a.id === tx.account_id);
+        const split = estimateLoanSplit(tx.amount, loan?.current_balance || 0, loan?.interest_rate);
+        setEditPrincipal(String(split.principal));
+        setEditInterest(String(split.interest));
+      }
+    } else {
+      setEditPrincipal('');
+      setEditInterest('');
+    }
   }
 
   async function handleSaveEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editingTx) return;
-    setLoading(true);
+    const newAmt = parseFloat(editAmount) || 0;
+    const receiptUrl = editFile ? await uploadReceipt(editFile) : editingTx.receipt_url;
+    const linkedAccId = editTxType === 'expense' ? null : editAccountId || null;
 
-    let updatedReceiptUrl = editingTx.receipt_url;
-    if (editReceiptFile) {
-      const uploaded = await uploadReceipt(editReceiptFile);
-      if (uploaded) updatedReceiptUrl = uploaded;
-    }
+    const newPrincipal = editTxType === 'loan_payment' ? parseFloat(editPrincipal) || 0 : null;
+    const newInterest = editTxType === 'loan_payment' ? parseFloat(editInterest) || 0 : null;
+
+    const oldDelta = getBalanceDelta(editingTx.tx_type, editingTx.amount, editingTx.status, editingTx.principal_amount);
+    const newDelta = getBalanceDelta(editTxType, newAmt, editStatus, newPrincipal);
 
     const { error } = await supabase
       .from('transactions')
       .update({
         title: editTitle,
-        amount: parseFloat(editAmount),
+        amount: newAmt,
         payment_date: editDate,
         category_id: editCategoryId || null,
+        account_id: linkedAccId,
+        tx_type: editTxType,
         status: editStatus,
-        receipt_url: updatedReceiptUrl,
+        principal_amount: newPrincipal,
+        interest_amount: newInterest,
+        receipt_url: receiptUrl,
         is_estimated: false,
       })
       .eq('id', editingTx.id);
 
     if (error) {
       alert(error.message);
-      setLoading(false);
       return;
     }
 
+    if (editingTx.account_id === linkedAccId) {
+      await adjustAccountBalance(linkedAccId, newDelta - oldDelta);
+    } else {
+      await adjustAccountBalance(editingTx.account_id, -oldDelta);
+      await adjustAccountBalance(linkedAccId, newDelta);
+    }
+
     setEditingTx(null);
-    await fetchTransactions();
+    await Promise.all([fetchReferenceData(), fetchTransactions()]);
+  }
+
+  async function handleDeleteTx(tx: Transaction) {
+    if (!confirm(`Delete "${tx.title}"?`)) return;
+    const oldDelta = getBalanceDelta(tx.tx_type, tx.amount, tx.status, tx.principal_amount);
+    await supabase.from('transactions').delete().eq('id', tx.id);
+    await adjustAccountBalance(tx.account_id, -oldDelta);
+    await Promise.all([fetchReferenceData(), fetchTransactions()]);
+  }
+
+  async function handleCreateInlineCategory(setter: (id: string) => void) {
+    const name = prompt('New category name:');
+    if (!name?.trim()) return;
+    const isFixed = confirm('Click OK if this is a FIXED recurring category, or Cancel for VARIABLE spending.');
+    const { data, error } = await supabase
+      .from('categories')
+      .insert({ name: name.trim(), type: isFixed ? 'fixed' : 'variable' })
+      .select()
+      .single();
+    if (error) {
+      alert(error.message);
+      return;
+    }
+    await fetchReferenceData();
+    if (data) setter(data.id);
+  }
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setLoading(true);
+    const { error } = isSignUp
+      ? await supabase.auth.signUp({ email, password })
+      : await supabase.auth.signInWithPassword({ email, password });
+    if (error) alert(error.message);
     setLoading(false);
   }
 
-  async function handleDeleteTransaction(id: string) {
-    if (!confirm('Delete this transaction permanently?')) return;
-    await supabase.from('transactions').delete().eq('id', id);
-    fetchTransactions();
-  }
-
-  // Summary KPIs
-  const paidTotal = transactions
-    .filter((t) => t.status === 'paid')
-    .reduce((sum, t) => sum + Number(t.amount), 0);
-
-  const pendingTotal = transactions
-    .filter((t) => t.status === 'pending')
-    .reduce((sum, t) => sum + Number(t.amount), 0);
-
-  const combinedTotal = paidTotal + pendingTotal;
-
-  if (authLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center text-sm text-gray-500">
-        Loading...
-      </div>
-    );
-  }
+  if (authLoading) return <div className="min-h-screen flex items-center justify-center text-sm text-gray-500">Loading...</div>;
 
   if (!session) {
     return (
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4 text-gray-900">
-        <form
-          onSubmit={handleAuth}
-          className="bg-white p-6 rounded-xl shadow-sm border max-w-sm w-full space-y-4"
-        >
+        <form onSubmit={handleAuth} className="bg-white p-6 rounded-xl shadow-sm border max-w-sm w-full space-y-4">
           <h1 className="text-xl font-bold">{isSignUp ? 'Create Account' : 'Sign In'}</h1>
-          <p className="text-xs text-gray-500">
-            Sign in to manage your recurring bills, variable expenses, and receipts.
-          </p>
-          <input
-            required
-            type="email"
-            placeholder="Email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            className="w-full border rounded-lg p-2 text-sm"
-          />
-          <input
-            required
-            type="password"
-            minLength={6}
-            placeholder="Password (min 6 chars)"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            className="w-full border rounded-lg p-2 text-sm"
-          />
-          <button
-            disabled={loading}
-            type="submit"
-            className="w-full bg-black text-white py-2 rounded-lg text-sm font-medium hover:bg-gray-800"
-          >
+          <input required type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+          <input required type="password" minLength={6} placeholder="Password (min 6 chars)" value={password} onChange={(e) => setPassword(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+          <button disabled={loading} type="submit" className="w-full bg-black text-white py-2 rounded-lg text-sm font-medium hover:bg-gray-800">
             {loading ? 'Please wait...' : isSignUp ? 'Sign Up' : 'Sign In'}
           </button>
-          <button
-            type="button"
-            onClick={() => setIsSignUp(!isSignUp)}
-            className="w-full text-xs text-blue-600 hover:underline"
-          >
+          <button type="button" onClick={() => setIsSignUp(!isSignUp)} className="w-full text-xs text-blue-600 hover:underline">
             {isSignUp ? 'Already have an account? Sign In' : "Don't have an account? Sign Up"}
           </button>
         </form>
@@ -637,612 +493,621 @@ export default function ExpenseTracker() {
     );
   }
 
+  // All Transactions Totals (Paid + Pending across all entries in timeframe)
+  const allPaidTotal = transactions
+    .filter((t) => t.status === 'paid')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const allPendingTotal = transactions
+    .filter((t) => t.status === 'pending')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  // True Spending Totals (Excludes CC Payments to prevent double counting)
+  const trueSpendingPaid = transactions
+    .filter((t) => t.status === 'paid' && t.tx_type !== 'cc_payment')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const trueSpendingPending = transactions
+    .filter((t) => t.status === 'pending' && t.tx_type !== 'cc_payment')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const ccPaymentsTotal = transactions
+    .filter((t) => t.tx_type === 'cc_payment')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const ccPaymentsPaid = transactions
+    .filter((t) => t.status === 'paid' && t.tx_type === 'cc_payment')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const ccPaymentsPending = transactions
+    .filter((t) => t.status === 'pending' && t.tx_type === 'cc_payment')
+    .reduce((s, t) => s + Number(t.amount || 0), 0);
+
+  const loanPrincipalPaid = transactions
+    .filter((t) => t.status === 'paid' && t.tx_type === 'loan_payment')
+    .reduce((s, t) => s + Number(t.principal_amount ?? t.amount ?? 0), 0);
+
+  const loanInterestPaid = transactions
+    .filter((t) => t.status === 'paid' && t.tx_type === 'loan_payment')
+    .reduce((s, t) => s + Number(t.interest_amount ?? 0), 0);
+
+  const creditCards = accounts.filter((a) => a.type === 'credit_card');
+  const loans = accounts.filter((a) => a.type === 'loan');
+
   return (
-    <div className="min-h-screen bg-gray-50 p-4 md:p-6 text-gray-900">
+    <div className="min-h-screen bg-gray-50 p-6 text-gray-900">
       <div className="max-w-6xl mx-auto space-y-6">
-        {/* Header, Filters & Summary KPIs */}
+        {/* Top Header Card with Timeframe & All-In Totals */}
         <div className="bg-white p-5 rounded-xl shadow-sm border space-y-4">
-          <div className="flex flex-wrap justify-between items-center gap-3">
+          <div className="flex flex-wrap justify-between items-center gap-4">
             <div>
-              <h1 className="text-2xl font-bold">Expense & Proof Tracker</h1>
-              <p className="text-xs text-gray-500">
-                {session.user.email} • Showing {transactions.length} items ({startDate} to {endDate})
-              </p>
+              <h1 className="text-2xl font-bold">Expense, Debt &amp; Receipt Tracker</h1>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-gray-500 mt-1">
+                <span>Showing {startDate} to {endDate}</span>
+                <span>•</span>
+                <span>
+                  All Total: <strong className="text-gray-900">${(allPaidTotal + allPendingTotal).toFixed(2)}</strong>
+                </span>
+                <span className="text-green-700 font-medium">
+                  Paid: ${allPaidTotal.toFixed(2)}
+                </span>
+                <span className="text-amber-600 font-medium">
+                  Pending: ${allPendingTotal.toFixed(2)}
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
               <select
-                value={timeframePreset}
-                onChange={(e) => handlePresetChange(e.target.value as TimeframePreset)}
+                value={preset}
+                onChange={(e) => {
+                  const val = e.target.value as TimeframePreset;
+                  setPreset(val);
+                  if (val !== 'custom') {
+                    const { start, end } = computePresetDates(val);
+                    setStartDate(start);
+                    setEndDate(end);
+                  }
+                }}
                 className="border rounded-lg p-2 text-sm bg-white"
               >
                 <option value="current_month">Current Month</option>
                 <option value="last_month">Last Month</option>
                 <option value="next_month">Next Month</option>
                 <option value="last_quarter">Last Quarter</option>
-                <option value="first_half">First Half (Jan – Jun)</option>
-                <option value="complete_year">Complete Year (Jan – Dec)</option>
+                <option value="first_half">First Half (Jan - Jun)</option>
+                <option value="full_year">Complete Year</option>
                 <option value="last_year">Last Year</option>
                 <option value="custom">Custom Date Range</option>
               </select>
 
-              {timeframePreset === 'custom' && (
-                <div className="flex items-center gap-2">
-                  <input
-                    type="date"
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="border rounded-lg p-2 text-sm"
-                  />
-                  <span className="text-xs text-gray-500">to</span>
-                  <input
-                    type="date"
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="border rounded-lg p-2 text-sm"
-                  />
-                </div>
+              {preset === 'custom' && (
+                <>
+                  <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="border rounded-lg p-2 text-sm" />
+                  <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="border rounded-lg p-2 text-sm" />
+                </>
               )}
 
-              <select
-                value={selectedCategoryFilter}
-                onChange={(e) => setSelectedCategoryFilter(e.target.value)}
-                className="border rounded-lg p-2 text-sm bg-white"
-              >
+              <select value={filterCategory} onChange={(e) => setFilterCategory(e.target.value)} className="border rounded-lg p-2 text-sm bg-white">
                 <option value="all">All Categories</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
 
-              <button
-                onClick={handleSignOut}
-                type="button"
-                className="inline-flex items-center gap-1 border rounded-lg px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-100"
-              >
+              <button onClick={() => supabase.auth.signOut()} className="inline-flex items-center gap-1 border rounded-lg px-3 py-2 text-xs font-medium hover:bg-gray-100">
                 <LogOut size={14} /> Sign Out
               </button>
             </div>
           </div>
+        </div>
 
-          <div className="grid grid-cols-3 gap-3 pt-2 border-t text-sm">
-            <div className="bg-green-50 border border-green-100 p-3 rounded-lg">
-              <p className="text-xs text-green-700">Paid</p>
-              <p className="text-lg font-bold text-green-900">${paidTotal.toFixed(2)}</p>
-            </div>
-            <div className="bg-amber-50 border border-amber-100 p-3 rounded-lg">
-              <p className="text-xs text-amber-700">Pending (incl. Est.)</p>
-              <p className="text-lg font-bold text-amber-900">${pendingTotal.toFixed(2)}</p>
-            </div>
-            <div className="bg-gray-100 border border-gray-200 p-3 rounded-lg">
-              <p className="text-xs text-gray-600">Total in Timeframe</p>
-              <p className="text-lg font-bold text-gray-900">${combinedTotal.toFixed(2)}</p>
-            </div>
+        {/* KPI Summary Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-white p-4 rounded-xl border shadow-sm">
+            <div className="text-xs text-gray-500">Paid Outflow (Excl. CC Pay)</div>
+            <div className="text-xl font-bold text-green-700">${trueSpendingPaid.toFixed(2)}</div>
+          </div>
+          <div className="bg-white p-4 rounded-xl border shadow-sm">
+            <div className="text-xs text-gray-500">Pending / Scheduled</div>
+            <div className="text-xl font-bold text-amber-600">${trueSpendingPending.toFixed(2)}</div>
+          </div>
+          <div className="bg-white p-4 rounded-xl border shadow-sm">
+            <div className="text-xs text-gray-500">Credit Card Payments</div>
+            <div className="text-xl font-bold text-purple-700">${ccPaymentsTotal.toFixed(2)}</div>
+            {(ccPaymentsPaid > 0 || ccPaymentsPending > 0) && (
+              <div className="text-[11px] text-gray-500 mt-0.5">
+                Paid: ${ccPaymentsPaid.toFixed(2)} • Pending: ${ccPaymentsPending.toFixed(2)}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Two-Column Forms */}
+        {/* Collapsible Loans & Credit Card Remaining Balances */}
+        <AccountsSection
+          accounts={accounts}
+          loanPrincipalPaid={loanPrincipalPaid}
+          loanInterestPaid={loanInterestPaid}
+          onRefresh={fetchReferenceData}
+        />
+
+        {/* Forms Grid */}
         <div className="grid md:grid-cols-2 gap-6">
-          {/* Left: Log Direct / Variable Expense + Receipt */}
-          <form
-            onSubmit={handleAddTransaction}
-            className="bg-white p-5 rounded-xl shadow-sm border space-y-4"
-          >
-            <h2 className="font-semibold text-lg flex items-center gap-2">
-              <Plus size={18} /> Log Payment & Receipt
-            </h2>
-            <input
-              required
-              placeholder="Description (e.g., Target Household, Credit Card)"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full border rounded-lg p-2 text-sm"
-            />
+          {/* Log Payment / Card Purchase */}
+          <form onSubmit={handleAddTransaction} className="bg-white p-5 rounded-xl shadow-sm border space-y-3">
+            <h2 className="font-semibold text-lg flex items-center gap-2"><Plus size={18} /> Log Payment or Purchase</h2>
+
+            <div className="grid grid-cols-2 gap-3">
+              <select
+                value={txType}
+                onChange={(e) => {
+                  const val = e.target.value as TxType;
+                  setTxType(val);
+                  if (val === 'cc_purchase' || val === 'cc_payment') {
+                    setAccountId(creditCards[0]?.id || '');
+                  } else if (val === 'loan_payment') {
+                    const defaultLoan = loans[0]?.id || '';
+                    setAccountId(defaultLoan);
+                    autoFillLoanSplit(amount, defaultLoan);
+                  } else {
+                    setAccountId('');
+                  }
+                }}
+                className="border rounded-lg p-2 text-sm bg-white font-medium"
+              >
+                <option value="expense">Standard Expense / Bill</option>
+                <option value="cc_purchase">Credit Card Purchase (+Bal)</option>
+                <option value="cc_payment">Credit Card Payment (-Bal)</option>
+                <option value="loan_payment">Loan Payment (Principal + Int)</option>
+              </select>
+
+              {txType !== 'expense' && (
+                <select
+                  required
+                  value={accountId}
+                  onChange={(e) => {
+                    setAccountId(e.target.value);
+                    if (txType === 'loan_payment') autoFillLoanSplit(amount, e.target.value);
+                  }}
+                  className="border rounded-lg p-2 text-sm bg-white"
+                >
+                  <option value="">Select {txType === 'loan_payment' ? 'Loan' : 'Credit Card'}...</option>
+                  {(txType === 'loan_payment' ? loans : creditCards).map((a) => (
+                    <option key={a.id} value={a.id}>{a.name} (${Number(a.current_balance).toFixed(2)})</option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            <input required placeholder="Description (e.g., Target, Chase Payment, Auto Loan)" value={title} onChange={(e) => setTitle(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+
             <div className="grid grid-cols-2 gap-3">
               <input
                 required
                 type="number"
                 step="0.01"
-                placeholder="Amount ($)"
+                placeholder="Total Amount ($)"
                 value={amount}
-                onChange={(e) => setAmount(e.target.value)}
+                onChange={(e) => {
+                  setAmount(e.target.value);
+                  if (txType === 'loan_payment') autoFillLoanSplit(e.target.value, accountId);
+                }}
                 className="border rounded-lg p-2 text-sm"
               />
-              <input
-                required
-                type="date"
-                value={paymentDate}
-                onChange={(e) => setPaymentDate(e.target.value)}
-                className="border rounded-lg p-2 text-sm"
-              />
+              <input required type="date" value={paymentDate} onChange={(e) => setPaymentDate(e.target.value)} className="border rounded-lg p-2 text-sm" />
             </div>
+
+            {txType === 'loan_payment' && (
+              <div className="grid grid-cols-2 gap-3 bg-emerald-50/70 p-3 rounded-lg border border-emerald-200">
+                <div>
+                  <label className="block text-[11px] font-medium text-emerald-900 mb-1">Principal Paid (-Balance)</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    value={principalAmt}
+                    onChange={(e) => {
+                      setPrincipalAmt(e.target.value);
+                      const tot = parseFloat(amount) || 0;
+                      const p = parseFloat(e.target.value) || 0;
+                      setInterestAmt(String(Math.max(0, Number((tot - p).toFixed(2)))));
+                    }}
+                    className="w-full border rounded-lg p-1.5 text-sm bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-rose-900 mb-1">Interest Paid (Finance Cost)</label>
+                  <input
+                    required
+                    type="number"
+                    step="0.01"
+                    value={interestAmt}
+                    onChange={(e) => {
+                      setInterestAmt(e.target.value);
+                      const tot = parseFloat(amount) || 0;
+                      const i = parseFloat(e.target.value) || 0;
+                      setPrincipalAmt(String(Math.max(0, Number((tot - i).toFixed(2)))));
+                    }}
+                    className="w-full border rounded-lg p-1.5 text-sm bg-white"
+                  />
+                </div>
+              </div>
+            )}
+
             <select
               value={categoryId}
-              onChange={(e) => handleCategorySelect(e.target.value, 'tx')}
+              onChange={(e) => (e.target.value === '__new__' ? handleCreateInlineCategory(setCategoryId) : setCategoryId(e.target.value))}
               className="w-full border rounded-lg p-2 text-sm bg-white"
             >
-              {categories.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name} ({c.type})
-                </option>
-              ))}
-              <option value="__add_new__">+ Add new category...</option>
+              {categories.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.type})</option>)}
+              <option value="__new__">+ Add new category...</option>
             </select>
+
             <div>
-              <label className="block text-xs text-gray-500 mb-1">
-                Upload Receipt / Proof of Payment (Image or PDF)
-              </label>
-              <input
-                type="file"
-                accept="image/*,.pdf"
-                onChange={(e) => setReceiptFile(e.target.files?.[0] || null)}
-                className="w-full text-sm"
-              />
+              <label className="block text-xs text-gray-500 mb-1">Upload Proof / Receipt (Image or PDF)</label>
+              <input type="file" accept="image/*,.pdf" onChange={(e) => setReceiptFile(e.target.files?.[0] || null)} className="w-full text-sm" />
             </div>
-            <button
-              disabled={loading}
-              type="submit"
-              className="w-full bg-black text-white py-2 rounded-lg text-sm font-medium hover:bg-gray-800"
-            >
-              {loading ? 'Saving...' : 'Save Payment'}
+
+            <button disabled={loading} type="submit" className="w-full bg-black text-white py-2 rounded-lg text-sm font-medium hover:bg-gray-800">
+              {loading ? 'Saving...' : 'Save Transaction'}
             </button>
           </form>
 
-          {/* Right: Monthly Recurring Config */}
-          <div className="bg-white p-5 rounded-xl shadow-sm border space-y-4">
-            <div className="flex justify-between items-center gap-2">
+          {/* Recurring Templates */}
+          <div className="bg-white p-5 rounded-xl shadow-sm border space-y-3">
+            <div className="flex justify-between items-center">
               <h2 className="font-semibold text-lg">Monthly Recurring Config</h2>
-              <button
-                onClick={generateBillsForTimeframe}
-                type="button"
-                className="flex items-center gap-1 text-xs bg-blue-50 text-blue-600 px-3 py-1.5 rounded-lg font-medium hover:bg-blue-100"
-              >
+              <button onClick={generateBillsForTimeframe} type="button" className="flex items-center gap-1 text-xs bg-blue-50 text-blue-600 px-3 py-1.5 rounded-lg font-medium hover:bg-blue-100">
                 <RefreshCw size={14} /> Populate Timeframe
               </button>
             </div>
 
             <form onSubmit={handleAddRule} className="space-y-3">
-              <input
-                required
-                placeholder="Bill Name (e.g., Rent, Electricity)"
-                value={ruleTitle}
-                onChange={(e) => setRuleTitle(e.target.value)}
-                className="w-full border rounded-lg p-2 text-sm"
-              />
               <div className="grid grid-cols-2 gap-3">
-                <input
-                  required
-                  type="number"
-                  step="0.01"
-                  placeholder={ruleIsVariable ? 'Est. Avg Amount ($)' : 'Fixed Amount ($)'}
-                  value={ruleAmount}
-                  onChange={(e) => setRuleAmount(e.target.value)}
-                  className="border rounded-lg p-2 text-sm"
-                />
-                <input
-                  required
-                  type="number"
-                  min="1"
-                  max="31"
-                  placeholder="Due Day (1-31)"
-                  value={ruleDay}
-                  onChange={(e) => setRuleDay(e.target.value)}
-                  className="border rounded-lg p-2 text-sm"
-                />
-              </div>
-              <select
-                value={ruleCategory}
-                onChange={(e) => handleCategorySelect(e.target.value, 'rule')}
-                className="w-full border rounded-lg p-2 text-sm bg-white"
-              >
-                {categories
-                  .filter((c) => c.type === 'fixed')
-                  .map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                <option value="__add_new__">+ Add new category...</option>
-              </select>
+                <select
+                  value={ruleTxType}
+                  onChange={(e) => {
+                    const val = e.target.value as 'expense' | 'loan_payment' | 'cc_payment';
+                    setRuleTxType(val);
+                    if (val === 'cc_payment') setRuleAccountId(creditCards[0]?.id || '');
+                    else if (val === 'loan_payment') setRuleAccountId(loans[0]?.id || '');
+                    else setRuleAccountId('');
+                  }}
+                  className="border rounded-lg p-2 text-sm bg-white"
+                >
+                  <option value="expense">Regular Monthly Bill</option>
+                  <option value="loan_payment">Recurring Loan Payment</option>
+                  <option value="cc_payment">Recurring CC Payment</option>
+                </select>
 
-              <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ruleIsVariable}
-                  onChange={(e) => setRuleIsVariable(e.target.checked)}
-                  className="rounded"
-                />
-                Amount changes every month (uses Est. Avg until actual bill is entered)
+                {ruleTxType !== 'expense' && (
+                  <select required value={ruleAccountId} onChange={(e) => setRuleAccountId(e.target.value)} className="border rounded-lg p-2 text-sm bg-white">
+                    <option value="">Select {ruleTxType === 'loan_payment' ? 'Loan' : 'Card'}...</option>
+                    {(ruleTxType === 'loan_payment' ? loans : creditCards).map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <input required placeholder="Bill Name (e.g., Rent, Auto Loan, Electricity)" value={ruleTitle} onChange={(e) => setRuleTitle(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+
+              <div className="grid grid-cols-2 gap-3">
+                <input required type="number" step="0.01" placeholder="Amount / Est. ($)" value={ruleAmount} onChange={(e) => setRuleAmount(e.target.value)} className="border rounded-lg p-2 text-sm" />
+                <input required type="number" min="1" max="31" placeholder="Due Day (1-31)" value={ruleDay} onChange={(e) => setRuleDay(e.target.value)} className="border rounded-lg p-2 text-sm" />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-gray-600">
+                <input type="checkbox" checked={ruleIsVariable} onChange={(e) => setRuleIsVariable(e.target.checked)} />
+                Amount changes every month (uses estimated amount until updated)
               </label>
 
-              <button
-                type="submit"
-                className="w-full border border-black text-black py-2 rounded-lg text-sm font-medium hover:bg-gray-100"
+              <select
+                value={ruleCategory}
+                onChange={(e) => (e.target.value === '__new__' ? handleCreateInlineCategory(setRuleCategory) : setRuleCategory(e.target.value))}
+                className="w-full border rounded-lg p-2 text-sm bg-white"
               >
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.type})</option>)}
+                <option value="__new__">+ Add new category...</option>
+              </select>
+
+              <button type="submit" className="w-full border border-black text-black py-2 rounded-lg text-sm font-medium hover:bg-gray-100">
                 Add Monthly Template
               </button>
             </form>
 
-            {/* Active Monthly Templates List */}
-            <div className="pt-2 border-t space-y-1.5 max-h-36 overflow-y-auto">
-              <p className="text-xs font-medium text-gray-500">Active Monthly Templates:</p>
-              {rules.length === 0 ? (
-                <p className="text-xs text-gray-400">No recurring templates yet.</p>
-              ) : (
-                rules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between text-xs bg-gray-50 px-2.5 py-1.5 rounded border"
-                  >
-                    <div>
-                      <span className="font-medium">{r.title}</span> —{' '}
-                      <span>
-                        {r.is_variable_amount ? `~$${Number(r.default_amount).toFixed(2)} est.` : `$${Number(r.default_amount).toFixed(2)}`}
-                      </span>{' '}
-                      <span className="text-gray-500">(Day {r.due_day})</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => openEditRuleModal(r)}
-                        type="button"
-                        title="Edit Template"
-                        className="text-blue-600 hover:text-blue-800"
-                      >
-                        <Pencil size={13} />
-                      </button>
-                      <button
-                        onClick={() => handleDeleteRule(r.id)}
-                        type="button"
-                        title="Delete Template"
-                        className="text-red-500 hover:text-red-700"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
+            <div className="space-y-1.5 pt-2 border-t max-h-36 overflow-y-auto text-xs">
+              {rules.map((r) => (
+                <div key={r.id} className="flex justify-between items-center bg-gray-50 px-2.5 py-1.5 rounded">
+                  <span>
+                    <strong>{r.title}</strong> — {r.is_variable_amount ? `~$${r.default_amount}` : `$${r.default_amount}`} (Day {r.due_day})
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button onClick={() => openEditRuleModal(r)} title="Edit Template" className="text-blue-600 hover:text-blue-800">
+                      <Pencil size={13} />
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await supabase.from('recurring_rules').delete().eq('id', r.id);
+                        fetchReferenceData();
+                      }}
+                      title="Delete Template"
+                      className="text-red-500 hover:text-red-700"
+                    >
+                      <Trash2 size={13} />
+                    </button>
                   </div>
-                ))
-              )}
+                </div>
+              ))}
             </div>
           </div>
         </div>
 
-        {/* Scrollable Filtered Transactions Table */}
-        <div className="bg-white rounded-xl shadow-sm border overflow-x-auto max-h-[500px] overflow-y-auto">
-          <table className="w-full text-left text-sm min-w-[700px]">
+        {/* Scrollable Ledger Table */}
+        <div className="bg-white rounded-xl shadow-sm border overflow-x-auto max-h-[520px] overflow-y-auto">
+          <table className="w-full text-left text-sm min-w-[820px]">
             <thead className="bg-gray-100 border-b text-gray-600 sticky top-0 z-10">
               <tr>
                 <th className="p-3">Date</th>
-                <th className="p-3">Payment</th>
+                <th className="p-3">Description</th>
+                <th className="p-3">Type / Breakdown</th>
                 <th className="p-3">Category</th>
-                <th className="p-3">Status (Click to Toggle)</th>
+                <th className="p-3">Status</th>
                 <th className="p-3">Proof</th>
                 <th className="p-3 text-right">Amount</th>
                 <th className="p-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y">
-              {transactions.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="p-6 text-center text-gray-400 text-sm">
-                    No transactions found in this timeframe.
+              {transactions.map((t) => (
+                <tr key={t.id} className="hover:bg-gray-50">
+                  <td className="p-3 whitespace-nowrap">{t.payment_date}</td>
+                  <td className="p-3 font-medium">{t.title}</td>
+                  <td className="p-3 text-xs space-y-1">
+                    {t.tx_type === 'cc_purchase' && <span className="px-2 py-0.5 rounded bg-purple-100 text-purple-800">CC Purchase ({t.accounts?.name})</span>}
+                    {t.tx_type === 'cc_payment' && <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800">CC Payment ({t.accounts?.name})</span>}
+                    {t.tx_type === 'loan_payment' && (
+                      <div>
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">Loan ({t.accounts?.name})</span>
+                        {t.principal_amount !== null && t.principal_amount !== undefined && (
+                          <div className="text-[11px] text-gray-500 mt-1">
+                            Prin: <strong>${Number(t.principal_amount).toFixed(2)}</strong> • Int: ${Number(t.interest_amount ?? 0).toFixed(2)}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {(!t.tx_type || t.tx_type === 'expense') && <span className="text-gray-500">Expense / Bill</span>}
+                  </td>
+                  <td className="p-3">
+                    <span className="px-2 py-0.5 bg-gray-100 rounded text-xs">{t.categories?.name}</span>
+                  </td>
+                  <td className="p-3">
+                    <button onClick={() => toggleStatus(t)} className="inline-flex items-center gap-1 text-xs font-medium">
+                      {t.status === 'paid' ? (
+                        <span className="text-green-600 inline-flex items-center gap-1"><CheckCircle size={14} /> Paid</span>
+                      ) : (
+                        <span className="text-amber-600 inline-flex items-center gap-1 underline"><Clock size={14} /> Pending</span>
+                      )}
+                    </button>
+                  </td>
+                  <td className="p-3">
+                    {t.receipt_url ? (
+                      <a href={t.receipt_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-blue-600 hover:underline text-xs">
+                        <Paperclip size={14} /> View
+                      </a>
+                    ) : (
+                      <span className="text-gray-400 text-xs">—</span>
+                    )}
+                  </td>
+                  <td className="p-3 text-right font-semibold">
+                    {t.is_estimated ? (
+                      <button onClick={() => openEditModal(t)} className="text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-xs">
+                        ~${Number(t.amount).toFixed(2)} (Est.)
+                      </button>
+                    ) : (
+                      <span>${Number(t.amount).toFixed(2)}</span>
+                    )}
+                  </td>
+                  <td className="p-3 text-right space-x-2">
+                    <button onClick={() => openEditModal(t)} title="Edit / Reclassify / Attach Receipt" className="text-gray-600 hover:text-black">
+                      <Pencil size={14} />
+                    </button>
+                    <button onClick={() => handleDeleteTx(t)} title="Delete" className="text-red-500 hover:text-red-700">
+                      <Trash2 size={14} />
+                    </button>
                   </td>
                 </tr>
-              ) : (
-                transactions.map((t) => (
-                  <tr key={t.id} className="hover:bg-gray-50">
-                    <td className="p-3 whitespace-nowrap">{t.payment_date}</td>
-                    <td className="p-3 font-medium">{t.title}</td>
-                    <td className="p-3">
-                      <span className="px-2 py-1 bg-gray-100 rounded text-xs">
-                        {t.categories?.name || 'Uncategorized'}
-                      </span>
-                    </td>
-                    <td className="p-3">
-                      <button
-                        onClick={() => toggleStatus(t)}
-                        type="button"
-                        title="Click to toggle Paid / Pending"
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition ${
-                          t.status === 'paid'
-                            ? 'bg-green-100 text-green-700 hover:bg-green-200'
-                            : 'bg-amber-100 text-amber-700 hover:bg-amber-200'
-                        }`}
-                      >
-                        {t.status === 'paid' ? (
-                          <>
-                            <CheckCircle size={13} /> Paid
-                          </>
-                        ) : (
-                          <>
-                            <Clock size={13} /> Pending
-                          </>
-                        )}
-                      </button>
-                    </td>
-                    <td className="p-3">
-                      {t.receipt_url ? (
-                        <a
-                          href={t.receipt_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-blue-600 hover:underline text-xs font-medium"
-                        >
-                          <Paperclip size={13} /> View Receipt
-                        </a>
-                      ) : (
-                        <button
-                          onClick={() => openEditModal(t)}
-                          type="button"
-                          className="inline-flex items-center gap-1 text-gray-500 hover:text-black text-xs underline"
-                        >
-                          <FilePlus2 size={13} /> Attach Proof
-                        </button>
-                      )}
-                    </td>
-                    <td className="p-3 text-right font-semibold whitespace-nowrap">
-                      {t.is_estimated ? (
-                        <button
-                          onClick={() => openEditModal(t)}
-                          type="button"
-                          title="Estimated amount — click to enter actual bill"
-                          className="inline-flex items-center gap-1 text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded text-xs font-medium hover:bg-amber-100"
-                        >
-                          ~${Number(t.amount).toFixed(2)} (Est.)
-                        </button>
-                      ) : (
-                        <span>${Number(t.amount).toFixed(2)}</span>
-                      )}
-                    </td>
-                    <td className="p-3 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-2">
-                        <button
-                          onClick={() => openEditModal(t)}
-                          type="button"
-                          title="Edit Amount / Date / Receipt"
-                          className="text-blue-600 hover:text-blue-800"
-                        >
-                          <Pencil size={15} />
-                        </button>
-                        <button
-                          onClick={() => handleDeleteTransaction(t.id)}
-                          type="button"
-                          title="Delete Transaction"
-                          className="text-red-500 hover:text-red-700"
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
+              ))}
             </tbody>
           </table>
         </div>
-      </div>
 
-      {/* Modal 1: Add New Category */}
-      {showNewCatModal && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleCreateCategory}
-            className="bg-white rounded-xl p-6 max-w-sm w-full space-y-4 shadow-xl"
-          >
-            <h3 className="font-bold text-lg">Add New Category</h3>
-            <input
-              required
-              autoFocus
-              placeholder="Category Name (e.g., Internet, Groceries)"
-              value={newCatName}
-              onChange={(e) => setNewCatName(e.target.value)}
-              className="w-full border rounded-lg p-2 text-sm"
-            />
-            <select
-              value={newCatType}
-              onChange={(e) => setNewCatType(e.target.value as 'fixed' | 'variable')}
-              className="w-full border rounded-lg p-2 text-sm bg-white"
-            >
-              <option value="fixed">Fixed (Shows in Recurring & Direct)</option>
-              <option value="variable">Variable (Shows in Direct Expenses)</option>
-            </select>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowNewCatModal(false)}
-                className="px-4 py-2 text-sm border rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 text-sm bg-black text-white rounded-lg"
-              >
-                Create Category
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+        {/* Edit Recurring Rule Modal */}
+        {editingRule && (
+          <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
+            <form onSubmit={handleSaveRuleEdit} className="bg-white rounded-xl p-6 max-w-md w-full space-y-4 shadow-xl">
+              <h3 className="font-bold text-lg">Edit Monthly Template</h3>
 
-      {/* Modal 2: Edit Transaction / Enter Actual Variable Bill / Upload Proof */}
-      {editingTx && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleSaveEdit}
-            className="bg-white rounded-xl p-6 max-w-md w-full space-y-4 shadow-xl"
-          >
-            <h3 className="font-bold text-lg">
-              {editingTx.is_estimated ? 'Enter Actual Bill & Proof' : 'Edit Payment & Proof'}
-            </h3>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">Description</label>
-              <input
-                required
-                value={editTitle}
-                onChange={(e) => setEditTitle(e.target.value)}
-                className="w-full border rounded-lg p-2 text-sm"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-gray-500 mb-1">Actual Amount ($)</label>
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={editRuleTxType}
+                  onChange={(e) => {
+                    const val = e.target.value as 'expense' | 'loan_payment' | 'cc_payment';
+                    setEditRuleTxType(val);
+                    if (val === 'cc_payment') setEditRuleAccountId(creditCards[0]?.id || '');
+                    else if (val === 'loan_payment') setEditRuleAccountId(loans[0]?.id || '');
+                    else setEditRuleAccountId('');
+                  }}
+                  className="border rounded-lg p-2 text-sm bg-white"
+                >
+                  <option value="expense">Regular Monthly Bill</option>
+                  <option value="loan_payment">Recurring Loan Payment</option>
+                  <option value="cc_payment">Recurring CC Payment</option>
+                </select>
+
+                {editRuleTxType !== 'expense' && (
+                  <select required value={editRuleAccountId} onChange={(e) => setEditRuleAccountId(e.target.value)} className="border rounded-lg p-2 text-sm bg-white">
+                    <option value="">Select {editRuleTxType === 'loan_payment' ? 'Loan' : 'Card'}...</option>
+                    {(editRuleTxType === 'loan_payment' ? loans : creditCards).map((a) => (
+                      <option key={a.id} value={a.id}>{a.name}</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <input required value={editRuleTitle} onChange={(e) => setEditRuleTitle(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+              <div className="grid grid-cols-2 gap-3">
+                <input required type="number" step="0.01" value={editRuleAmount} onChange={(e) => setEditRuleAmount(e.target.value)} className="border rounded-lg p-2 text-sm" />
+                <input required type="number" min="1" max="31" value={editRuleDay} onChange={(e) => setEditRuleDay(e.target.value)} className="border rounded-lg p-2 text-sm" />
+              </div>
+              <label className="flex items-center gap-2 text-xs text-gray-600">
+                <input type="checkbox" checked={editRuleIsVariable} onChange={(e) => setEditRuleIsVariable(e.target.checked)} />
+                Amount changes every month
+              </label>
+              <select value={editRuleCategory} onChange={(e) => setEditRuleCategory(e.target.value)} className="w-full border rounded-lg p-2 text-sm bg-white">
+                {categories.map((c) => <option key={c.id} value={c.id}>{c.name} ({c.type})</option>)}
+              </select>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setEditingRule(null)} className="px-4 py-2 text-sm border rounded-lg">Cancel</button>
+                <button type="submit" className="px-4 py-2 text-sm bg-black text-white rounded-lg">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        )}
+
+        {/* Edit Transaction Modal */}
+        {editingTx && (
+          <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
+            <form onSubmit={handleSaveEdit} className="bg-white rounded-xl p-6 max-w-md w-full space-y-4 shadow-xl">
+              <h3 className="font-bold text-lg">Edit Transaction &amp; Proof</h3>
+
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={editTxType}
+                  onChange={(e) => {
+                    const val = e.target.value as TxType;
+                    setEditTxType(val);
+                    if (val === 'cc_purchase' || val === 'cc_payment') {
+                      setEditAccountId(creditCards[0]?.id || '');
+                    } else if (val === 'loan_payment') {
+                      const defaultLoan = loans[0]?.id || '';
+                      setEditAccountId(defaultLoan);
+                      const loan = accounts.find((a) => a.id === defaultLoan);
+                      const split = estimateLoanSplit(parseFloat(editAmount) || 0, loan?.current_balance || 0, loan?.interest_rate);
+                      setEditPrincipal(String(split.principal));
+                      setEditInterest(String(split.interest));
+                    } else {
+                      setEditAccountId('');
+                    }
+                  }}
+                  className="border rounded-lg p-2 text-sm bg-white font-medium"
+                >
+                  <option value="expense">Standard Expense / Bill</option>
+                  <option value="cc_purchase">Credit Card Purchase (+Bal)</option>
+                  <option value="cc_payment">Credit Card Payment (-Bal)</option>
+                  <option value="loan_payment">Loan Payment (Principal + Int)</option>
+                </select>
+
+                {editTxType !== 'expense' && (
+                  <select
+                    required
+                    value={editAccountId}
+                    onChange={(e) => {
+                      setEditAccountId(e.target.value);
+                      if (editTxType === 'loan_payment') {
+                        const loan = accounts.find((a) => a.id === e.target.value);
+                        const split = estimateLoanSplit(parseFloat(editAmount) || 0, loan?.current_balance || 0, loan?.interest_rate);
+                        setEditPrincipal(String(split.principal));
+                        setEditInterest(String(split.interest));
+                      }
+                    }}
+                    className="border rounded-lg p-2 text-sm bg-white"
+                  >
+                    <option value="">Select {editTxType === 'loan_payment' ? 'Loan' : 'Credit Card'}...</option>
+                    {(editTxType === 'loan_payment' ? loans : creditCards).map((a) => (
+                      <option key={a.id} value={a.id}>{a.name} (${Number(a.current_balance).toFixed(2)})</option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              <input required value={editTitle} onChange={(e) => setEditTitle(e.target.value)} className="w-full border rounded-lg p-2 text-sm" />
+              <div className="grid grid-cols-2 gap-3">
                 <input
                   required
                   type="number"
                   step="0.01"
                   value={editAmount}
-                  onChange={(e) => setEditAmount(e.target.value)}
-                  className="w-full border rounded-lg p-2 text-sm"
+                  onChange={(e) => {
+                    setEditAmount(e.target.value);
+                    if (editTxType === 'loan_payment') {
+                      const loan = accounts.find((a) => a.id === editAccountId);
+                      const split = estimateLoanSplit(parseFloat(e.target.value) || 0, loan?.current_balance || 0, loan?.interest_rate);
+                      setEditPrincipal(String(split.principal));
+                      setEditInterest(String(split.interest));
+                    }
+                  }}
+                  className="border rounded-lg p-2 text-sm"
                 />
+                <input required type="date" value={editDate} onChange={(e) => setEditDate(e.target.value)} className="border rounded-lg p-2 text-sm" />
               </div>
-              <div>
-                <label className="block text-xs text-gray-500 mb-1">Payment Date</label>
-                <input
-                  required
-                  type="date"
-                  value={editDate}
-                  onChange={(e) => setEditDate(e.target.value)}
-                  className="w-full border rounded-lg p-2 text-sm"
-                />
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-gray-500 mb-1">Category</label>
-                <select
-                  value={editCategoryId}
-                  onChange={(e) => handleCategorySelect(e.target.value, 'editTx')}
-                  className="w-full border rounded-lg p-2 text-sm bg-white"
-                >
-                  {categories.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                  <option value="__add_new__">+ Add new category...</option>
+
+              {editTxType === 'loan_payment' && (
+                <div className="grid grid-cols-2 gap-3 bg-emerald-50/70 p-3 rounded-lg border border-emerald-200">
+                  <div>
+                    <label className="block text-[11px] font-medium text-emerald-900 mb-1">Principal Paid ($)</label>
+                    <input
+                      required
+                      type="number"
+                      step="0.01"
+                      value={editPrincipal}
+                      onChange={(e) => {
+                        setEditPrincipal(e.target.value);
+                        const tot = parseFloat(editAmount) || 0;
+                        const p = parseFloat(e.target.value) || 0;
+                        setEditInterest(String(Math.max(0, Number((tot - p).toFixed(2)))));
+                      }}
+                      className="w-full border rounded-lg p-1.5 text-sm bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-rose-900 mb-1">Interest Paid ($)</label>
+                    <input
+                      required
+                      type="number"
+                      step="0.01"
+                      value={editInterest}
+                      onChange={(e) => {
+                        setEditInterest(e.target.value);
+                        const tot = parseFloat(editAmount) || 0;
+                        const i = parseFloat(e.target.value) || 0;
+                        setEditPrincipal(String(Math.max(0, Number((tot - i).toFixed(2)))));
+                      }}
+                      className="w-full border rounded-lg p-1.5 text-sm bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <select value={editCategoryId} onChange={(e) => setEditCategoryId(e.target.value)} className="border rounded-lg p-2 text-sm bg-white">
+                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
-              </div>
-              <div>
-                <label className="block text-xs text-gray-500 mb-1">Status</label>
-                <select
-                  value={editStatus}
-                  onChange={(e) => setEditStatus(e.target.value as 'paid' | 'pending')}
-                  className="w-full border rounded-lg p-2 text-sm bg-white"
-                >
+                <select value={editStatus} onChange={(e) => setEditStatus(e.target.value as 'paid' | 'pending')} className="border rounded-lg p-2 text-sm bg-white">
                   <option value="paid">Paid</option>
                   <option value="pending">Pending</option>
                 </select>
               </div>
-            </div>
-            <div>
-              <label className="block text-xs text-gray-500 mb-1">
-                {editingTx.receipt_url ? 'Replace Receipt (Optional)' : 'Upload Receipt / Proof'}
-              </label>
-              <input
-                type="file"
-                accept="image/*,.pdf"
-                onChange={(e) => setEditReceiptFile(e.target.files?.[0] || null)}
-                className="w-full text-sm"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setEditingTx(null)}
-                className="px-4 py-2 text-sm border rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                disabled={loading}
-                type="submit"
-                className="px-4 py-2 text-sm bg-black text-white rounded-lg"
-              >
-                {loading ? 'Saving...' : 'Save Changes'}
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Modal 3: Edit Monthly Recurring Template */}
-      {editingRule && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center p-4 z-50">
-          <form
-            onSubmit={handleSaveRuleEdit}
-            className="bg-white rounded-xl p-6 max-w-md w-full space-y-4 shadow-xl"
-          >
-            <h3 className="font-bold text-lg">Edit Monthly Template</h3>
-            <input
-              required
-              value={editRuleTitle}
-              onChange={(e) => setEditRuleTitle(e.target.value)}
-              className="w-full border rounded-lg p-2 text-sm"
-            />
-            <div className="grid grid-cols-2 gap-3">
-              <input
-                required
-                type="number"
-                step="0.01"
-                placeholder="Est. Amount ($)"
-                value={editRuleAmount}
-                onChange={(e) => setEditRuleAmount(e.target.value)}
-                className="border rounded-lg p-2 text-sm"
-              />
-              <input
-                required
-                type="number"
-                min="1"
-                max="31"
-                placeholder="Due Day (1-31)"
-                value={editRuleDay}
-                onChange={(e) => setEditRuleDay(e.target.value)}
-                className="border rounded-lg p-2 text-sm"
-              />
-            </div>
-            <select
-              value={editRuleCategory}
-              onChange={(e) => handleCategorySelect(e.target.value, 'editRule')}
-              className="w-full border rounded-lg p-2 text-sm bg-white"
-            >
-              {categories
-                .filter((c) => c.type === 'fixed')
-                .map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              <option value="__add_new__">+ Add new category...</option>
-            </select>
-            <label className="flex items-center gap-2 text-xs text-gray-600 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={editRuleIsVariable}
-                onChange={(e) => setEditRuleIsVariable(e.target.checked)}
-                className="rounded"
-              />
-              Amount changes every month (uses Est. Avg until actual bill is entered)
-            </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setEditingRule(null)}
-                className="px-4 py-2 text-sm border rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="px-4 py-2 text-sm bg-black text-white rounded-lg"
-              >
-                Save Changes
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+              <div>
+                <label className="block text-xs text-gray-500 mb-1">Attach / Replace Receipt</label>
+                <input type="file" accept="image/*,.pdf" onChange={(e) => setEditFile(e.target.files?.[0] || null)} className="w-full text-sm" />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setEditingTx(null)} className="px-4 py-2 text-sm border rounded-lg">Cancel</button>
+                <button type="submit" className="px-4 py-2 text-sm bg-black text-white rounded-lg">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
